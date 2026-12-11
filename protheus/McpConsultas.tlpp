@@ -1,0 +1,467 @@
+#include "tlpp-core.th"
+#include "tlpp-rest.th"
+
+/*/{Protheus.doc} McpConsultas
+Endpoints REST de leitura consumidos pelo protheus-mcp-server (modo rest).
+
+Decisões:
+ - Só GET. Não existe endpoint de gravação para um assistente de IA chamar.
+ - Toda consulta usa FWExecStatement com parâmetros (?), nunca concatena valor do request no SQL.
+ - As filiais pedidas são conferidas de novo aqui contra o MV_XMCPFIL. O servidor MCP já filtra,
+   mas o ERP não confia no cliente.
+ - Teto de linhas por consulta (MV_XMCPMAX), mesmo que o cliente peça mais.
+ - O usuário do REST deve ser um usuário de serviço só com acesso a essas rotas.
+
+Parâmetros (SX6):
+ MV_XMCPFIL  C  Filiais liberadas para consulta, separadas por vírgula. Ex.: 01,02
+ MV_XMCPMAX  N  Máximo de linhas por consulta. Ex.: 100
+/*/
+
+namespace mcp.consultas
+
+// ---------------------------------------------------------------- produtos
+
+@Get("/api/mcp/v1/produtos")
+user function buscarProdutos() as logical
+    local jQuery  := oRest:getQueryRequest() as json
+    local cTermo  := Upper(texto(jQuery["termo"])) as character
+    local nLimite := limite(jQuery["limite"]) as numeric
+    local oQry    as object
+    local cAlias  as character
+    local aRet    := {} as array
+
+    if Len(cTermo) < 2
+        return erro(400, "Informe ao menos 2 caracteres em termo.")
+    endif
+
+    oQry := FWExecStatement():New( ;
+        "SELECT B1_COD, B1_DESC, B1_UM, B1_TIPO, B1_GRUPO, B1_PRV1, B1_MSBLQL " + ;
+        "  FROM " + RetSqlName("SB1") + ;
+        " WHERE B1_FILIAL = ? AND D_E_L_E_T_ = ' ' " + ;
+        "   AND (B1_COD LIKE ? OR UPPER(B1_DESC) LIKE ?) " + ;
+        " ORDER BY B1_COD")
+    oQry:setString(1, xFilial("SB1"))
+    oQry:setString(2, cTermo + "%")
+    oQry:setString(3, "%" + cTermo + "%")
+    cAlias := oQry:openAlias()
+
+    while !(cAlias)->(EoF()) .and. Len(aRet) < nLimite
+        aAdd(aRet, produtoJson(cAlias))
+        (cAlias)->(dbSkip())
+    end
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(aRet)
+
+@Get("/api/mcp/v1/produtos/:codigo")
+user function consultarProduto() as logical
+    local cCod   := Upper(AllTrim(oRest:getPathParamsRequest()["codigo"])) as character
+    local oQry   as object
+    local cAlias as character
+    local jRet   as json
+
+    oQry := FWExecStatement():New( ;
+        "SELECT B1_COD, B1_DESC, B1_UM, B1_TIPO, B1_GRUPO, B1_PRV1, B1_MSBLQL " + ;
+        "  FROM " + RetSqlName("SB1") + ;
+        " WHERE B1_FILIAL = ? AND B1_COD = ? AND D_E_L_E_T_ = ' '")
+    oQry:setString(1, xFilial("SB1"))
+    oQry:setString(2, cCod)
+    cAlias := oQry:openAlias()
+
+    if (cAlias)->(EoF())
+        (cAlias)->(dbCloseArea())
+        return erro(404, "Produto não encontrado.")
+    endif
+    jRet := produtoJson(cAlias)
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(jRet)
+
+@Get("/api/mcp/v1/produtos/:codigo/saldos")
+user function saldosProduto() as logical
+    local cCod     := Upper(AllTrim(oRest:getPathParamsRequest()["codigo"])) as character
+    local aFiliais := filiais(oRest:getQueryRequest()["filiais"]) as variant
+    local oQry     as object
+    local cAlias   as character
+    local aRet     := {} as array
+    local jSaldo   as json
+
+    if aFiliais == nil
+        return erro(403, "Filial não liberada para consulta.")
+    endif
+
+    oQry := FWExecStatement():New( ;
+        "SELECT B2_FILIAL, B2_COD, B2_LOCAL, B2_QATU, B2_QEMP, B2_RESERVA, B2_QPEDVEN " + ;
+        "  FROM " + RetSqlName("SB2") + ;
+        " WHERE B2_FILIAL IN (?) AND B2_COD = ? AND D_E_L_E_T_ = ' ' " + ;
+        " ORDER BY B2_FILIAL, B2_LOCAL")
+    oQry:setIn(1, aFiliais)
+    oQry:setString(2, cCod)
+    cAlias := oQry:openAlias()
+
+    while !(cAlias)->(EoF())
+        jSaldo := JsonObject():New()
+        jSaldo["filial"]          := AllTrim((cAlias)->B2_FILIAL)
+        jSaldo["produto"]         := AllTrim((cAlias)->B2_COD)
+        jSaldo["armazem"]         := AllTrim((cAlias)->B2_LOCAL)
+        jSaldo["atual"]           := (cAlias)->B2_QATU
+        jSaldo["empenhado"]       := (cAlias)->B2_QEMP
+        jSaldo["reservado"]       := (cAlias)->B2_RESERVA
+        jSaldo["pedidosAFaturar"] := (cAlias)->B2_QPEDVEN
+        aAdd(aRet, jSaldo)
+        (cAlias)->(dbSkip())
+    end
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(aRet)
+
+// ---------------------------------------------------------------- clientes
+
+@Get("/api/mcp/v1/clientes/:codigo/:loja")
+user function consultarCliente() as logical
+    local jPath  := oRest:getPathParamsRequest() as json
+    local oQry   as object
+    local cAlias as character
+    local jRet   as json
+
+    oQry := FWExecStatement():New( ;
+        "SELECT A1_COD, A1_LOJA, A1_NOME, A1_CGC, A1_MUN, A1_EST, A1_LC, A1_VENCLC, A1_RISCO, A1_MSBLQL " + ;
+        "  FROM " + RetSqlName("SA1") + ;
+        " WHERE A1_FILIAL = ? AND A1_COD = ? AND A1_LOJA = ? AND D_E_L_E_T_ = ' '")
+    oQry:setString(1, xFilial("SA1"))
+    oQry:setString(2, AllTrim(jPath["codigo"]))
+    oQry:setString(3, AllTrim(jPath["loja"]))
+    cAlias := oQry:openAlias()
+
+    if (cAlias)->(EoF())
+        (cAlias)->(dbCloseArea())
+        return erro(404, "Cliente não encontrado.")
+    endif
+
+    jRet := JsonObject():New()
+    jRet["codigo"]           := AllTrim((cAlias)->A1_COD)
+    jRet["loja"]             := AllTrim((cAlias)->A1_LOJA)
+    jRet["nome"]             := AllTrim((cAlias)->A1_NOME)
+    jRet["documento"]        := AllTrim((cAlias)->A1_CGC)
+    jRet["cidade"]           := AllTrim((cAlias)->A1_MUN)
+    jRet["uf"]               := AllTrim((cAlias)->A1_EST)
+    jRet["limiteCredito"]    := (cAlias)->A1_LC
+    jRet["vencimentoLimite"] := dataIso((cAlias)->A1_VENCLC)
+    jRet["risco"]            := AllTrim((cAlias)->A1_RISCO)
+    jRet["bloqueado"]        := (cAlias)->A1_MSBLQL == "1"
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(jRet)
+
+@Get("/api/mcp/v1/clientes/:codigo/:loja/titulos")
+user function titulosCliente() as logical
+    local jPath    := oRest:getPathParamsRequest() as json
+    local aFiliais := filiais(oRest:getQueryRequest()["filiais"]) as variant
+    local oQry     as object
+    local cAlias   as character
+    local aRet     := {} as array
+    local jTit     as json
+    local nLimite  := limite(nil) as numeric
+
+    if aFiliais == nil
+        return erro(403, "Filial não liberada para consulta.")
+    endif
+
+    // Só títulos com saldo; abatimentos (AB-) e adiantamentos (RA) ficam de fora da posição.
+    oQry := FWExecStatement():New( ;
+        "SELECT E1_FILIAL, E1_PREFIXO, E1_NUM, E1_PARCELA, E1_TIPO, E1_CLIENTE, E1_LOJA, " + ;
+        "       E1_EMISSAO, E1_VENCREA, E1_VALOR, E1_SALDO " + ;
+        "  FROM " + RetSqlName("SE1") + ;
+        " WHERE E1_FILIAL IN (?) AND E1_CLIENTE = ? AND E1_LOJA = ? " + ;
+        "   AND E1_SALDO > 0 AND E1_TIPO NOT IN ('RA ', 'AB-', 'NCC') AND D_E_L_E_T_ = ' ' " + ;
+        " ORDER BY E1_VENCREA")
+    oQry:setIn(1, aFiliais)
+    oQry:setString(2, AllTrim(jPath["codigo"]))
+    oQry:setString(3, AllTrim(jPath["loja"]))
+    cAlias := oQry:openAlias()
+
+    while !(cAlias)->(EoF()) .and. Len(aRet) < nLimite
+        jTit := JsonObject():New()
+        jTit["filial"]         := AllTrim((cAlias)->E1_FILIAL)
+        jTit["prefixo"]        := AllTrim((cAlias)->E1_PREFIXO)
+        jTit["numero"]         := AllTrim((cAlias)->E1_NUM)
+        jTit["parcela"]        := AllTrim((cAlias)->E1_PARCELA)
+        jTit["tipo"]           := AllTrim((cAlias)->E1_TIPO)
+        jTit["cliente"]        := AllTrim((cAlias)->E1_CLIENTE)
+        jTit["loja"]           := AllTrim((cAlias)->E1_LOJA)
+        jTit["emissao"]        := dataIso((cAlias)->E1_EMISSAO)
+        jTit["vencimentoReal"] := dataIso((cAlias)->E1_VENCREA)
+        jTit["valor"]          := (cAlias)->E1_VALOR
+        jTit["saldo"]          := (cAlias)->E1_SALDO
+        aAdd(aRet, jTit)
+        (cAlias)->(dbSkip())
+    end
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(aRet)
+
+// ---------------------------------------------------------------- pedidos
+
+@Get("/api/mcp/v1/pedidos")
+user function listarPedidos() as logical
+    local jQuery   := oRest:getQueryRequest() as json
+    local aFiliais := filiais(jQuery["filiais"]) as variant
+    local nLimite  := limite(jQuery["limite"]) as numeric
+    local cStatus  := texto(jQuery["status"]) as character
+    local cSql     as character
+    local aParams  := {} as array
+    local oQry     as object
+    local cAlias   as character
+    local aRet     := {} as array
+    local jPed     as json
+    local nI       as numeric
+
+    if aFiliais == nil
+        return erro(403, "Filial não liberada para consulta.")
+    endif
+
+    cSql := "SELECT C5_FILIAL, C5_NUM, C5_CLIENTE, C5_LOJACLI, C5_EMISSAO, C5_CONDPAG, C5_NOTA " + ;
+            "  FROM " + RetSqlName("SC5") + ;
+            " WHERE C5_FILIAL IN (?) AND D_E_L_E_T_ = ' '"
+
+    if !Empty(jQuery["cliente"])
+        cSql += " AND C5_CLIENTE = ?"
+        aAdd(aParams, AllTrim(jQuery["cliente"]))
+    endif
+    if !Empty(jQuery["loja"])
+        cSql += " AND C5_LOJACLI = ?"
+        aAdd(aParams, AllTrim(jQuery["loja"]))
+    endif
+    if !Empty(jQuery["desde"])
+        cSql += " AND C5_EMISSAO >= ?"
+        aAdd(aParams, StrTran(jQuery["desde"], "-", ""))
+    endif
+    cSql += " ORDER BY C5_EMISSAO DESC, C5_NUM DESC"
+
+    oQry := FWExecStatement():New(cSql)
+    oQry:setIn(1, aFiliais)
+    for nI := 1 to Len(aParams)
+        oQry:setString(nI + 1, aParams[nI])
+    next
+    cAlias := oQry:openAlias()
+
+    // O status depende da SC9, então o filtro por status é aplicado depois de calculado.
+    while !(cAlias)->(EoF()) .and. Len(aRet) < nLimite
+        jPed := resumoPedido(cAlias)
+        if Empty(cStatus) .or. jPed["status"] == cStatus
+            aAdd(aRet, jPed)
+        endif
+        (cAlias)->(dbSkip())
+    end
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(aRet)
+
+@Get("/api/mcp/v1/pedidos/:filial/:numero")
+user function consultarPedido() as logical
+    local jPath    := oRest:getPathParamsRequest() as json
+    local aFiliais := filiais(jPath["filial"]) as variant
+    local oQry     as object
+    local cAlias   as character
+    local jPed     as json
+    local jItem    as json
+
+    if aFiliais == nil
+        return erro(403, "Filial não liberada para consulta.")
+    endif
+
+    oQry := FWExecStatement():New( ;
+        "SELECT C5_FILIAL, C5_NUM, C5_CLIENTE, C5_LOJACLI, C5_EMISSAO, C5_CONDPAG, C5_NOTA " + ;
+        "  FROM " + RetSqlName("SC5") + ;
+        " WHERE C5_FILIAL = ? AND C5_NUM = ? AND D_E_L_E_T_ = ' '")
+    oQry:setString(1, aFiliais[1])
+    oQry:setString(2, AllTrim(jPath["numero"]))
+    cAlias := oQry:openAlias()
+
+    if (cAlias)->(EoF())
+        (cAlias)->(dbCloseArea())
+        return erro(404, "Pedido não encontrado.")
+    endif
+    jPed := resumoPedido(cAlias)
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+    jPed["itens"] := {}
+    oQry := FWExecStatement():New( ;
+        "SELECT C6_ITEM, C6_PRODUTO, C6_DESCRI, C6_QTDVEN, C6_QTDENT, C6_PRCVEN, C6_VALOR, C6_LOCAL " + ;
+        "  FROM " + RetSqlName("SC6") + ;
+        " WHERE C6_FILIAL = ? AND C6_NUM = ? AND D_E_L_E_T_ = ' ' ORDER BY C6_ITEM")
+    oQry:setString(1, jPed["filial"])
+    oQry:setString(2, jPed["numero"])
+    cAlias := oQry:openAlias()
+
+    while !(cAlias)->(EoF())
+        jItem := JsonObject():New()
+        jItem["item"]               := AllTrim((cAlias)->C6_ITEM)
+        jItem["produto"]            := AllTrim((cAlias)->C6_PRODUTO)
+        jItem["descricao"]          := AllTrim((cAlias)->C6_DESCRI)
+        jItem["quantidade"]         := (cAlias)->C6_QTDVEN
+        jItem["quantidadeEntregue"] := (cAlias)->C6_QTDENT
+        jItem["precoUnitario"]      := (cAlias)->C6_PRCVEN
+        jItem["total"]              := (cAlias)->C6_VALOR
+        jItem["armazem"]            := AllTrim((cAlias)->C6_LOCAL)
+        aAdd(jPed["itens"], jItem)
+        (cAlias)->(dbSkip())
+    end
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return ok(jPed)
+
+// ---------------------------------------------------------------- apoio
+
+/*/ Monta o resumo a partir de uma linha da SC5 e calcula o status pela SC6/SC9. /*/
+static function resumoPedido(cAlias as character) as json
+    local jPed := JsonObject():New() as json
+    local cFil := (cAlias)->C5_FILIAL as character
+    local cNum := (cAlias)->C5_NUM as character
+    local oQry as object
+    local cTot as character
+
+    jPed["filial"]            := AllTrim(cFil)
+    jPed["numero"]            := AllTrim(cNum)
+    jPed["cliente"]           := AllTrim((cAlias)->C5_CLIENTE)
+    jPed["loja"]              := AllTrim((cAlias)->C5_LOJACLI)
+    jPed["emissao"]           := dataIso((cAlias)->C5_EMISSAO)
+    jPed["condicaoPagamento"] := AllTrim((cAlias)->C5_CONDPAG)
+    jPed["notaFiscal"]        := iif(Empty((cAlias)->C5_NOTA), nil, AllTrim((cAlias)->C5_NOTA))
+
+    // Valor e saldo a entregar dos itens
+    oQry := FWExecStatement():New( ;
+        "SELECT SUM(C6_VALOR) VALOR, SUM(C6_QTDVEN - C6_QTDENT) PENDENTE " + ;
+        "  FROM " + RetSqlName("SC6") + ;
+        " WHERE C6_FILIAL = ? AND C6_NUM = ? AND D_E_L_E_T_ = ' '")
+    oQry:setString(1, cFil)
+    oQry:setString(2, cNum)
+    cTot := oQry:openAlias()
+    jPed["valorTotal"] := (cTot)->VALOR
+    jPed["status"]     := statusPedido(cFil, cNum, (cTot)->PENDENTE, !Empty((cAlias)->C5_NOTA))
+    (cTot)->(dbCloseArea())
+    oQry:destroy()
+
+return jPed
+
+/*/
+Status a partir da SC9 (liberações ainda não faturadas):
+ C9_BLCRED preenchido (exceto '10' = já faturado) -> bloqueio de crédito
+ C9_BLEST  preenchido (exceto '10')               -> bloqueio de estoque
+ liberação sem bloqueio                           -> liberado
+/*/
+static function statusPedido(cFil as character, cNum as character, nPendente as numeric, lTemNota as logical) as character
+    local oQry   as object
+    local cAlias as character
+    local cRet   as character
+
+    if nPendente <= 0
+        return "ENCERRADO"
+    endif
+
+    oQry := FWExecStatement():New( ;
+        "SELECT " + ;
+        "  SUM(CASE WHEN C9_BLCRED NOT IN ('  ', '10') THEN 1 ELSE 0 END) CREDITO, " + ;
+        "  SUM(CASE WHEN C9_BLEST  NOT IN ('  ', '10') THEN 1 ELSE 0 END) ESTOQUE, " + ;
+        "  COUNT(*) LIBERADOS " + ;
+        "  FROM " + RetSqlName("SC9") + ;
+        " WHERE C9_FILIAL = ? AND C9_PEDIDO = ? AND C9_NFISCAL = ' ' AND D_E_L_E_T_ = ' '")
+    oQry:setString(1, cFil)
+    oQry:setString(2, cNum)
+    cAlias := oQry:openAlias()
+
+    do case
+        case (cAlias)->CREDITO > 0
+            cRet := "BLOQUEADO_CREDITO"
+        case (cAlias)->ESTOQUE > 0
+            cRet := "BLOQUEADO_ESTOQUE"
+        case (cAlias)->LIBERADOS > 0
+            cRet := "LIBERADO"
+        case lTemNota
+            cRet := "FATURADO"
+        otherwise
+            cRet := "EM_ABERTO"
+    endcase
+
+    (cAlias)->(dbCloseArea())
+    oQry:destroy()
+
+return cRet
+
+static function produtoJson(cAlias as character) as json
+    local jProd := JsonObject():New() as json
+    jProd["codigo"]     := AllTrim((cAlias)->B1_COD)
+    jProd["descricao"]  := AllTrim((cAlias)->B1_DESC)
+    jProd["unidade"]    := AllTrim((cAlias)->B1_UM)
+    jProd["tipo"]       := AllTrim((cAlias)->B1_TIPO)
+    jProd["grupo"]      := AllTrim((cAlias)->B1_GRUPO)
+    jProd["precoVenda"] := (cAlias)->B1_PRV1
+    jProd["bloqueado"]  := (cAlias)->B1_MSBLQL == "1"
+return jProd
+
+/*/ Filiais pedidas ∩ MV_XMCPFIL. Devolve nil se alguma não for permitida. /*/
+static function filiais(xPedidas) as variant
+    local aPermitidas := StrTokArr2(SuperGetMV("MV_XMCPFIL", .F., "01"), ",", .F.) as array
+    local aPedidas    as array
+    local nI          as numeric
+    local cPedidas := texto(xPedidas) as character
+
+    aEval(aPermitidas, {|x, i| aPermitidas[i] := AllTrim(x)})
+
+    if Empty(cPedidas)
+        return aPermitidas
+    endif
+
+    aPedidas := StrTokArr2(AllTrim(cPedidas), ",", .F.)
+    for nI := 1 to Len(aPedidas)
+        aPedidas[nI] := AllTrim(aPedidas[nI])
+        if aScan(aPermitidas, {|x| AllTrim(x) == aPedidas[nI]}) == 0
+            return nil
+        endif
+    next
+
+return aPedidas
+
+static function limite(xPedido) as numeric
+    local nMax := SuperGetMV("MV_XMCPMAX", .F., 100) as numeric
+    local nPed := iif(ValType(xPedido) == "C", Val(xPedido), 0) as numeric
+return iif(nPed > 0, Min(nPed, nMax), nMax)
+
+/*/ Valor de query string ou path: nil vira "". /*/
+static function texto(xValor) as character
+return iif(ValType(xValor) == "C", AllTrim(xValor), "")
+
+/*/ 20261210 -> "2026-12-10"; data vazia -> nil (vira null no JSON). /*/
+static function dataIso(cData as character) as variant
+    if Empty(cData)
+        return nil
+    endif
+return Left(cData, 4) + "-" + SubStr(cData, 5, 2) + "-" + Right(cData, 2)
+
+static function ok(xCorpo) as logical
+    local jCorpo as json
+    oRest:setKeyHeaderResponse("Content-Type", "application/json; charset=utf-8")
+    if ValType(xCorpo) == "A"
+        jCorpo := JsonObject():New()
+        jCorpo:set(xCorpo)
+        oRest:setResponse(jCorpo:toJson())
+    else
+        oRest:setResponse(xCorpo:toJson())
+    endif
+return .T.
+
+static function erro(nStatus as numeric, cMensagem as character) as logical
+    local jErro := JsonObject():New() as json
+    jErro["mensagem"] := cMensagem
+    oRest:setStatusCode(nStatus)
+    oRest:setKeyHeaderResponse("Content-Type", "application/json; charset=utf-8")
+    oRest:setResponse(jErro:toJson())
+return .T.

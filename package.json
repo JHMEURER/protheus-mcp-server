@@ -1,0 +1,29 @@
+{
+  "name": "protheus-mcp-server",
+  "version": "1.0.0",
+  "description": "Servidor MCP que deixa assistentes de IA consultarem o TOTVS Protheus com segurança: somente leitura, filiais permitidas, limites e auditoria.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "protheus-mcp-server": "src/index.ts"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "demo": "node scripts/demo.ts",
+    "inspector": "npx @modelcontextprotocol/inspector node src/index.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  }
+}

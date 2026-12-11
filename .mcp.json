@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "protheus": {
+      "command": "node",
+      "args": ["src/index.ts"],
+      "env": {
+        "PROTHEUS_MODO": "simulado",
+        "MCP_FILIAIS": "01,02"
+      }
+    }
+  }
+}
